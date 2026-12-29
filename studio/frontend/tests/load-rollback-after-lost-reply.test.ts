@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-// A load whose reply was lost (e.g. page reload) keeps running on the backend,
-// so rolling back would replace it with the previous model.
+// Rolling back would replace a running load.
 
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -10,7 +9,8 @@ import test from "node:test";
 
 import { readSrc } from "./helpers/kit.ts";
 import { loadWithStubs } from "./helpers/module-stubs.ts";
-import { skillLoadCardEvent } from "../src/features/chat/api/skill-load-event.ts";
+import * as runtimePayload from "../src/features/settings/api/llama-runtime-payload.ts";
+import * as runtimeIdentity from "../src/features/chat/lib/llama-runtime-identity.ts";
 
 const paddedResponse = await import("../src/features/chat/api/padded-response.ts");
 const { shouldRestorePreviousModel, loadOutcomeUnknown } = await import(
@@ -95,7 +95,7 @@ function realAuthFetch(port: number): AuthApi {
 
 function realLoadModel(auth: AuthApi): ChatApi {
   return loadWithStubs<ChatApi>(new URL("../src/features/chat/api/chat-api.ts", import.meta.url), {
-    "./skill-load-event": { skillLoadCardEvent },
+    "./chat-generation-api": { normalizeChatGenerationChunkPayload: (frame: unknown) => frame },
     "./thread-read-cache.ts": loadWithStubs(
       new URL("../src/features/chat/api/thread-read-cache.ts", import.meta.url),
       {},
@@ -116,10 +116,12 @@ function realLoadModel(auth: AuthApi): ChatApi {
     },
     "../utils/openapi-support": { readAdvertisedPatchGuards: () => null },
     "../utils/load-warning-toast": { showLoadWarning: () => {} },
+    "../lib/llama-runtime-identity": runtimeIdentity,
     "../lib/load-request": loadWithStubs(
       new URL("../src/features/chat/lib/load-request.ts", import.meta.url),
       {
         "./server-tuning-fields": {},
+        "../../settings/api/llama-runtime-payload.ts": runtimePayload,
         "../../../lib/managed-engine.ts": loadWithStubs(
           new URL("../src/lib/managed-engine.ts", import.meta.url),
           {},

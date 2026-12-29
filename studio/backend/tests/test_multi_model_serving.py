@@ -410,6 +410,34 @@ def test_idle_unload_spares_pinned_and_filling_slots(backends, monkeypatch):
     assert model_slots.slots == []
 
 
+@pytest.mark.parametrize(
+    "primary, extra, shown",
+    [
+        (None, None, None),
+        (False, False, False),
+        (False, True, True),
+        (True, False, True),
+        (None, True, True),
+        (False, None, False),
+    ],
+)
+def test_the_status_tells_a_memory_squeeze_of_any_loaded_model(
+    backends, monkeypatch, primary, extra, shown
+):
+    async def slot_status(subject):
+        llama = inf.get_llama_cpp_backend()
+        return InferenceStatusResponse(
+            active_model = llama.model_identifier, gpu_memory_squeezed = llama.gpu_memory_squeezed
+        )
+
+    monkeypatch.setattr(inf, "_slot_status", slot_status)
+    backends[0].gpu_memory_squeezed = primary
+    backends[1].llama.gpu_memory_squeezed = extra
+    assert asyncio.run(inf.get_status("s")).gpu_memory_squeezed is shown
+    named = asyncio.run(inf.get_status("s", model = "org/B-GGUF"))
+    assert named.gpu_memory_squeezed is extra
+
+
 def test_status_describes_the_named_slot_and_lists_the_rest(backends, monkeypatch):
     async def slot_status(subject):
         return InferenceStatusResponse(active_model = inf.get_llama_cpp_backend().model_identifier)
@@ -2780,3 +2808,38 @@ def test_status_reads_embedding_detection_once_per_file():
     backend._gguf_path = "/m/embed.gguf"
     assert inference._status_is_embedding(backend) is True
     assert Backend.calls == 2
+
+
+def test_mixed_named_runtime_gpu_admission_refuses_before_creating_slot(backends, monkeypatch):
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+
+    primary, extra = backends
+    runtime_id = "00000000-0000-4000-8000-000000000001"
+    named = LoadRequest(model_path = "org/C-GGUF", llama_runtime_id = runtime_id, alongside = True)
+    with pytest.raises(HTTPException) as exc:
+        _selected(named)
+    assert exc.value.status_code == 409
+    assert primary.is_active and extra.llama.is_active and model_slots.slots == [extra]
+    primary._gpu_offload_active = False
+    extra.llama._gpu_offload_active = False
+    assert _selected(named) not in (None, extra)
+    # A stock replacement must not price the kept named resident by its ordinal.
+    extra.llama._gpu_offload_active = True
+    extra.llama.last_load_intent = SimpleNamespace(
+        runtime = SimpleNamespace(allows_stock_recovery = False)
+    )
+    with pytest.raises(HTTPException) as exc:
+        _selected(LoadRequest(model_path = "org/C-GGUF"))
+    assert exc.value.status_code == 409
+    assert primary.is_active and extra.llama.is_active
+
+
+def test_named_replacement_is_not_a_second_gpu_resident(backends):
+    primary, extra = backends
+    model_slots.slots[:] = []
+    named = LoadRequest(
+        model_path = "org/C-GGUF", llama_runtime_id = "00000000-0000-4000-8000-000000000001"
+    )
+    assert _selected(named) is None
+    assert primary.is_active

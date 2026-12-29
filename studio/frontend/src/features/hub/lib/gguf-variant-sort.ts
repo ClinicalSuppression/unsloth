@@ -2,6 +2,7 @@
 // Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
 import type { GgufVariantDetail } from "@/features/hub/inventory";
+import { requiresQualifiedGgufRuntime, withGgufRuntimeRequirementLabel } from "@/lib/gguf-runtime-requirement";
 import { formatBytes } from "@/features/hub/lib/format";
 import { ggufVariantsMatch } from "@/features/hub/lib/model-identity";
 import {
@@ -13,9 +14,9 @@ import {
 } from "@/lib/gguf-fit";
 
 export function ggufVariantDisplayLabel(
-  variant: Pick<GgufVariantDetail, "display_label" | "quant">,
+  variant: Pick<GgufVariantDetail, "display_label" | "quant" | "runtime_requirement">,
 ): string {
-  return variant.display_label?.trim() || variant.quant;
+  return withGgufRuntimeRequirementLabel(variant.display_label?.trim() || variant.quant, variant);
 }
 
 export function ggufVariantDownloadSizeBytes(
@@ -29,7 +30,6 @@ type GgufVariantTransfer = Pick<
   "download_size_bytes" | "size_bytes" | "download_remaining_bytes" | "partial"
 >;
 
-/** On a partial, the measured remainder; unmeasured falls back to the total. */
 export function ggufVariantTransferBytes(variant: GgufVariantTransfer): number {
   const total = ggufVariantDownloadSizeBytes(variant);
   if (!variant.partial) return total;
@@ -37,7 +37,6 @@ export function ggufVariantTransferBytes(variant: GgufVariantTransfer): number {
   return typeof remaining === "number" && remaining >= 0 ? remaining : total;
 }
 
-/** A partial says what is left. */
 export function ggufVariantTransferLabel(variant: GgufVariantTransfer): string {
   const label = formatBytes(ggufVariantTransferBytes(variant));
   return variant.partial ? `${label} left` : label;
@@ -93,6 +92,8 @@ export function sortDownloadableGgufVariants(
   resources: GgufFitInput,
 ): GgufVariantDetail[] {
   return [...variants].sort((a, b) => {
+    const runtimeDelta = Number(requiresQualifiedGgufRuntime(a)) - Number(requiresQualifiedGgufRuntime(b));
+    if (runtimeDelta !== 0) return runtimeDelta;
     const statusDelta =
       ggufVariantDownloadStatusRank(a) - ggufVariantDownloadStatusRank(b);
     if (statusDelta !== 0) return statusDelta;
@@ -146,8 +147,7 @@ export function resolveLocalGgufVariant<T extends { quant: string }>(
   return variants[0] ?? null;
 }
 
-// The memory bar loads the cached file, so an update's merged row (published
-// lookup table, cached size) would mix two revisions; read the cached row.
+// An update's merged row mixes two revisions; the memory bar needs the cached row.
 export function localGgufMemoryBarVariant<T extends { quant: string }>(
   selected: (T & { update_available?: boolean }) | null,
   localVariants: readonly T[] | null | undefined,

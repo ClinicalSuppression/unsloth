@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved. See /studio/LICENSE.AGPL-3.0
 
-"""Models kept loaded beside the primary, each with its own llama-server; routed_slot selects one."""
-
 import asyncio
 import atexit
 import contextvars
@@ -31,13 +29,15 @@ class ExtraSlot:
     generations: set = field(default_factory = set)
     refs: int = 0
     generation_refs: dict[threading.Event, int] = field(default_factory = dict)
+    # Await exact selected-runtime reconciliation before becoming routable.
+    runtime_pending: bool = False
 
 
 slots: list[ExtraSlot] = []
 lock = threading.Lock()
 # (slot, model_path) while a load fills a slot of its own.
 loading: Optional[tuple[ExtraSlot, str]] = None
-# Out of routing, server not yet stopped (saving or failed to stop): still priced, retried by drops.
+# Out of routing but the server is not yet stopped: still priced, retried by drops.
 stuck: list[ExtraSlot] = []
 _claimed: list[ExtraSlot] = []
 _saving: list[ExtraSlot] = []
@@ -78,13 +78,36 @@ def _worker_alive(orchestrator) -> bool:
     return bool(callable(worker_alive) and worker_alive())
 
 
+def unverified_runtime_gpu_mapping(llama) -> bool:
+    """A named launch has not established correspondence to the shared host GPU pool."""
+    intent = getattr(llama, "last_load_intent", None)
+    if intent is None:
+        intent = getattr(llama, "_restart_guard_intent", None)
+    runtime = getattr(intent, "runtime", None)
+    return runtime is not None and not runtime.allows_stock_recovery
+
+
+def physical_planned_vram_mib(llama) -> dict[int, int]:
+    """Never credit an unqualified child ordinal as a host physical allocation."""
+    if unverified_runtime_gpu_mapping(llama):
+        return {}
+    return getattr(llama, "_planned_vram_mib", None) or {}
+
+
 def cpu_only(llama) -> bool:
-    """A running llama-server started with no GPU layers: unloading it frees no VRAM."""
     return bool(llama.is_active) and getattr(llama, "_gpu_offload_active", None) is False
 
 
+def unverified_runtime_gpu_conflict(incoming_named: bool, peer) -> bool:
+    """A GPU-resident peer cannot be safely priced in an unrelated runtime's index space."""
+    return bool(
+        getattr(peer, "is_active", False)
+        and not cpu_only(peer)
+        and (incoming_named or unverified_runtime_gpu_mapping(peer))
+    )
+
+
 def holds_vram() -> bool:
-    """A kept model on the GPU or one loading; a llama-server started with no GPU layers is not."""
     return any_loading() or any(
         slot.orchestrator.active_model_name
         or (slot in stuck and _worker_alive(slot.orchestrator))
@@ -105,8 +128,13 @@ def visible_loading() -> Optional[tuple[ExtraSlot, str]]:
 
 
 def serving_slot(requested: str, candidates: list[ExtraSlot], satisfies) -> Optional[ExtraSlot]:
-    """Slot serving ``requested`` (None: primary); one repo's quants: last used, primary ties."""
-    serving = [slot for slot in (None, *candidates) if in_slot(slot, lambda: satisfies(requested))]
+    """Slot serving requested (None: primary); among one repo's quants the last used wins, primary on ties."""
+    serving = [
+        slot
+        for slot in (None, *candidates)
+        if (slot is None or not slot.runtime_pending)
+        and in_slot(slot, lambda: satisfies(requested))
+    ]
     return max(serving, key = lambda s: s.last_used if s else primary_last_used, default = None)
 
 
@@ -123,7 +151,7 @@ async def route(
     satisfies,
     touch: bool = True,
 ) -> Optional[ExtraSlot]:
-    """Route to the ``requested`` slot until the task ends; ``touch=False`` keeps LRU order."""
+    """Routes to the requested slot until the task ends; touch=False keeps LRU order."""
     routed_slot.set(None)
     if not (slots and isinstance(requested, str) and requested):
         return None
@@ -149,7 +177,7 @@ async def route(
 def reserve(slot: ExtraSlot) -> bool:
     """Holds the slot until the task ends, not the request: a chat run outlives the POST that queued it."""
     with lock:
-        if slot not in slots:
+        if slot not in slots or slot.runtime_pending:
             return False
         slot.refs += 1
 
@@ -168,12 +196,11 @@ def eviction_victims(
     gpu_indices = None,
     discrete: bool = False,
 ) -> list[ExtraSlot]:
-    """LRU idle slots freeing short_mib on gpu_indices, one at a time when a footprint is unknown
-    since the retry prices the rest; a slot still answering is never a victim."""
+    """LRU idle slots freeing short_mib on gpu_indices; one at a time if a footprint is unknown."""
     candidates = [s for s in visible() if s is not exclude and in_use(s)]
     victims, freed = [], 0
     for slot in sorted(candidates, key = lambda s: s.last_used):
-        planned = getattr(slot.llama, "_planned_vram_mib", {})
+        planned = physical_planned_vram_mib(slot.llama)
         held = sum(mib for idx, mib in planned.items() if gpu_indices is None or idx in gpu_indices)
         if slot.generations or slot.refs or (planned and not held):
             continue
@@ -187,7 +214,6 @@ def eviction_victims(
 
 
 def claim_victim(slot: ExtraSlot) -> bool:
-    """Take ``slot`` out of routing unless a request reached it since it was picked."""
     with lock:
         if slot.generations or slot.refs or slot not in slots:
             return False
@@ -200,12 +226,10 @@ def evict(
     short_mib: int,
     gpu_indices = None,
 ) -> list[ExtraSlot]:
-    """Unload the idle slots ``eviction_victims`` picks."""
     return evict_these(eviction_victims(exclude, short_mib, gpu_indices))
 
 
 def evict_these(victims, save_kv = None) -> list[ExtraSlot]:
-    """Unload ``victims``, skipping any a request reached since they were picked."""
     dropped = []
     for victim in victims:
         if claim_victim(victim) and not drop(victim, save_kv):
@@ -218,7 +242,6 @@ def all_generations() -> set:
 
 
 def routed_generation_count() -> int:
-    """Generations on the model this task is routed to; each model decodes on its own server."""
     slot = routed_slot.get()
     if slot is not None:
         return len(slot.generations)
@@ -227,7 +250,7 @@ def routed_generation_count() -> int:
 
 
 def drop(slot: ExtraSlot, save_kv: Optional[Callable] = None) -> bool:
-    """Whether the slot stays loaded: ``save_kv`` returned that its unload was called off."""
+    """True when ``save_kv`` called off the unload, so the slot stays loaded."""
     with suppress(ValueError):
         slots.remove(slot)
     with lock:
@@ -243,7 +266,6 @@ def drop(slot: ExtraSlot, save_kv: Optional[Callable] = None) -> bool:
     if saves:
         called_off = save_kv(slot)
         with lock:
-            # Gone from _saving: another drop is tearing it down.
             if slot in _saving:
                 _saving.remove(slot)
                 if called_off:
@@ -288,8 +310,7 @@ def _tear_down(slot: ExtraSlot) -> None:
 
 
 def stop_orchestrator_workers() -> None:
-    """Drop every slot running an orchestrator worker, for the transformers sidecar swap. Raises
-    when one survives: it would lazy-import from the swapped package tree."""
+    """Drops orchestrator-worker slots for the transformers sidecar swap; raises if one survives."""
 
     doomed = [
         s for s in resident() if s.orchestrator.active_model_name or _worker_alive(s.orchestrator)
@@ -308,8 +329,7 @@ def _drop_where(
     strict: bool = False,
     save_kv = None,
 ) -> int:
-    """``strict`` raises once every slot was tried if any teardown failed: a GPU handoff must not
-    proceed past a server that may still hold VRAM."""
+    """strict raises on any failed teardown, after trying all: the server may still hold VRAM."""
     filling = loading[0] if loading else None
     doomed = [slot for slot in list(slots) if predicate(slot, slot is filling)]
     retried = list(stuck)
@@ -336,8 +356,6 @@ def unload_extra_models(
     strict: bool = False,
     save_kv = None,
 ) -> int:
-    """Drop every slot, or with ``keep`` only the loaded ones it does not spare. Returns how many."""
-
     def doomed(slot, filling):
         loaded = slot.llama.is_loaded or slot.orchestrator.active_model_name
         return not (spare_filling and filling) and (
@@ -354,7 +372,6 @@ def unload_idle(save_kv = None) -> int:
 
 
 def audio_cpp_model_names(orchestrator) -> list[str]:
-    """The audio.cpp models an orchestrator holds or is loading: their servers run from the managed tree."""
     from core.inference.audio_cpp_models import AUDIO_CPP_AUDIO_TYPES, looks_like_audio_cpp
 
     # Snapshot the loads first: one that publishes between the two reads moves from loading to held.
@@ -368,7 +385,6 @@ def audio_cpp_model_names(orchestrator) -> list[str]:
 
 
 def unload_audio_cpp_slots(strict: bool = False) -> int:
-    """Drop every slot holding or loading an audio.cpp model, for the audio.cpp runtime swap."""
     doomed = [slot for slot in list(slots) if audio_cpp_model_names(slot.orchestrator)]
     for slot in doomed:
         # drop() keeps the loading marker, so a load still ahead of its spawn would start a worker after it.
@@ -378,7 +394,6 @@ def unload_audio_cpp_slots(strict: bool = False) -> int:
 
 
 def unload_llama_slots(strict: bool = False) -> int:
-    """Drop every slot running or starting a llama-server, a GGUF load still filling one included."""
     return _drop_where(
         lambda slot, filling: slot.llama.is_active
         or slot.llama.is_loaded

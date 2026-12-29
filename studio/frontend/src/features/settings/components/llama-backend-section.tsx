@@ -32,6 +32,7 @@ import {
 import { useLlamaBackendSwitch } from "../hooks/use-llama-backend-switch";
 import { backendDisplayName } from "../lib/llama-backend-labels";
 import { SettingsRow } from "./settings-row";
+import { LlamaRuntimeCatalogSection } from "./llama-runtime-catalog-section";
 import { SettingsSection } from "./settings-section";
 
 const UNSUPPORTED_REASONS: Record<string, TranslationKey> = {
@@ -328,8 +329,7 @@ export function LlamaBackendSection() {
           <Button
             size="sm"
             onClick={apply}
-            // Same blockers as the Select: an env pin can leave the row dirty while the server
-            // would refuse it.
+            // An env pin can leave the row dirty while the server would refuse to apply it.
             disabled={!dirty || !status?.supported || envLocked}
             data-testid="llama-backend-apply"
           >
@@ -400,6 +400,7 @@ export function LlamaBackendSection() {
       {loadError ? (
         <p className="pb-3 text-xs text-destructive">{loadError}</p>
       ) : null}
+      <LlamaRuntimeCatalogSection />
     </SettingsSection>
   );
 }

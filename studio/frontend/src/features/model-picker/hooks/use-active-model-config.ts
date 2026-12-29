@@ -41,6 +41,7 @@ export function useActiveModelConfig(): ActiveModelConfigState {
   const loadIn4bit = useChatRuntimeStore((s) => s.params.loadIn4bit !== false);
   const activeGgufVariant = useChatRuntimeStore((s) => s.activeGgufVariant);
   const activeLoadId = useChatRuntimeStore((s) => s.activeLoadId);
+  const residentCheckpoint = useChatRuntimeStore((s) => s.residentCheckpoint);
   const loadedIsGguf = useChatRuntimeStore((s) => s.loadedIsGguf);
   const loadedIsMlx = useChatRuntimeStore((s) => s.loadedIsMlx);
   const loadedEngine = useChatRuntimeStore((s) => s.loadedEngine);
@@ -62,7 +63,7 @@ export function useActiveModelConfig(): ActiveModelConfigState {
   const speculativeType = useChatRuntimeStore((s) => s.speculativeType);
   const specDraftNMax = useChatRuntimeStore((s) => s.specDraftNMax);
   const nParallel = useChatRuntimeStore((s) => s.nParallel);
-  // preserve inherited launch intent until the corresponding control changes.
+  // Preserve inherited launch intent until its control changes.
   const reasoningBudget = useChatRuntimeStore((s) =>
     s.reasoningBudget === s.loadedReasoningBudget
       ? (s.loadedReasoningBudgetRequested ?? s.reasoningBudget)
@@ -88,6 +89,7 @@ export function useActiveModelConfig(): ActiveModelConfigState {
   const chatTemplateOverride = useChatRuntimeStore(
     (s) => s.chatTemplateOverride,
   );
+  const loadedLlamaRuntimeId = useChatRuntimeStore((s) => s.loadedLlamaRuntimeId);
   const loadedLlamaExtraArgs = useChatRuntimeStore(
     (s) => s.loadedLlamaExtraArgs,
   );
@@ -138,7 +140,7 @@ export function useActiveModelConfig(): ActiveModelConfigState {
       engineMtp,
       engineParallelRequests,
       customContextLength: customContextLength ?? null,
-      // Self-sizing backends carry no pin: this is the resolved length, not the user's choice.
+      // Self-sizing backends have no pin; the store holds the resolved length.
       maxSeqLength: isGgufModel || isMlx || isNpuModelId(checkpoint) ? null : maxSeqLength,
       kvCacheDtype: kvCacheDtype ?? null,
       mlxKvQuant: effectiveMlxKvQuant,
@@ -152,7 +154,7 @@ export function useActiveModelConfig(): ActiveModelConfigState {
       npuPowerMode: isNpuModelId(checkpoint) ? npuPowerMode : null,
       npuPrefillChunkLen: isNpuModelId(checkpoint) ? npuPrefillChunkLen : null,
       npuImgPreResize: isNpuModelId(checkpoint) ? npuImgPreResize : null,
-      // FastFlowLM has no speculative decoding; "auto" here reads as an edit right after an NPU load.
+      // FastFlowLM has no speculative decoding; "auto" would read as an edit.
       speculativeType: isNpuModelId(checkpoint) ? null : (speculativeType ?? "auto"),
       specDraftNMax: specDraftNMax ?? null,
       nParallel: nParallel ?? null,
@@ -192,6 +194,7 @@ export function useActiveModelConfig(): ActiveModelConfigState {
       selectedGpuIds,
       selectedGpuIndexKind,
       tensorSplit: splitRatio,
+      ...(loadedLlamaRuntimeId && loadedLlamaRuntimeId !== "default" && residentCheckpoint && (residentCheckpoint === checkpoint || residentCheckpoint === activeLoadId) ? { llamaRuntimeId: loadedLlamaRuntimeId } : {}),
       // Undefined until the runtime reports a list, so the editor can hydrate the stored row.
       ...(loadedLlamaExtraArgs != null
         ? { llamaExtraArgs: [...loadedLlamaExtraArgs] }
@@ -200,6 +203,7 @@ export function useActiveModelConfig(): ActiveModelConfigState {
   }, [
     checkpoint,
     activeLoadId,
+    residentCheckpoint,
     isGguf,
     isGgufModel,
     isMlx,
@@ -241,6 +245,7 @@ export function useActiveModelConfig(): ActiveModelConfigState {
     engramPrecision,
     chatTemplateOverride,
     loadedLlamaExtraArgs,
+    loadedLlamaRuntimeId,
     gpuMemoryMode,
     gpuLayers,
     nCpuMoe,

@@ -5,8 +5,9 @@ import assert from "node:assert/strict";
 import { register } from "node:module";
 import test from "node:test";
 import { readSrc } from "./helpers/kit.ts";
+import { loadedRuntimeIdentityFields } from "../src/features/chat/lib/llama-runtime-identity.ts";
 import { engineLaunchFieldsFrom } from "../src/features/chat/lib/engine-launch-fields.ts";
-import { isGgufEngine } from "../src/lib/managed-engine.ts";
+import { isGgufEngine, templateOverrideForEngine } from "../src/lib/managed-engine.ts";
 
 register("./store-settings-resolver.mjs", import.meta.url);
 const { resolveFitMaxSeqLength, unpinnedLoadContext } = await import(
@@ -21,10 +22,11 @@ const hydrateBody = new Function(
   "checkpointId",
   "status",
   "engineLaunchFieldsFrom",
+  "loadedRuntimeIdentityFields",
   `return { ${applier.slice(start, end)} };`,
 );
 const hydrate = (checkpointId: string, status: Record<string, unknown>) =>
-  hydrateBody(checkpointId, status, engineLaunchFieldsFrom) as Record<string, unknown>;
+  hydrateBody(checkpointId, status, engineLaunchFieldsFrom, loadedRuntimeIdentityFields) as Record<string, unknown>;
 
 const runtime = readSrc("features/chat/hooks/use-chat-model-runtime.ts");
 const rollbackStart = runtime.indexOf("engine: rollbackState.loadedEngine,");
@@ -106,4 +108,24 @@ test("a failed switch restores Strata with the context it was asked for, not the
   assert.equal(rollbackSize("strata", null), 0);
   assert.equal(rollbackSize("strata", 1048576), 1048576);
   assert.equal(rollbackSize("auto", null), 131072);
+});
+
+test("a failed switch sends a saved chat template back to the default engine only", () => {
+  const from = runtime.indexOf("chat_template_override:", rollbackEnd);
+  const to = runtime.indexOf("cache_type_kv:", from);
+  assert.ok(from > rollbackEnd && to > from);
+  const template = new Function(
+    "rollbackState",
+    "templateOverrideForEngine",
+    `return { ${runtime.slice(from, to)} }.chat_template_override;`,
+  );
+  const sent = (loadedEngine: string) =>
+    template(
+      { loadedEngine, loadedChatTemplateOverride: "{{ x }}" },
+      templateOverrideForEngine,
+    );
+  // Managed engines refuse a template, so the previous model would not come back.
+  assert.equal(sent("strata"), null);
+  assert.equal(sent("vllm"), null);
+  assert.equal(sent("auto"), "{{ x }}");
 });
